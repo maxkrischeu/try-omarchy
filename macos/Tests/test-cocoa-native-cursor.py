@@ -31,7 +31,7 @@ def native_branch(source: str, marker: str) -> str:
 
 
 class NativeCursorTests(unittest.TestCase):
-    def test_cursor_tracking_leaves_input_and_activation_to_appkit(self) -> None:
+    def test_cursor_tracking_only_extends_background_motion(self) -> None:
         changes = "\n".join(line[1:] for line in COCOA.read_text(encoding="utf-8").splitlines()
                             if line.startswith(("+", "-")) and not line.startswith(("+++", "---")))
         self.assertIn("options |= NSTrackingCursorUpdate;", changes)
@@ -39,10 +39,13 @@ class NativeCursorTests(unittest.TestCase):
         resume = patched(COCOA).split("[self raiseAllKeys];", 1)[1].split("\n}", 1)[0]
         self.assertIn("else if (native_pointer_enabled)", resume)
         self.assertIn("[heads[i].view refreshNativePointer:YES]", resume)
-        self.assertNotRegex(changes, r"\b(?:CGS|SLS)[A-Z]|\bactivate(?:\]|[A-Z])")
-        for token in ("NSTrackingActiveAlways", "dlsym", "CursorRectsWhenInactive",
-                      "handleMouseEvent:", "qemu_input_", "grabMouse]", "keyboard_released =",
-                      "makeKey", "orderFront", "orderWindow:"):
+        self.assertIn("options |= NSTrackingActiveAlways;", changes)
+        self.assertIn("if (!isMouseGrabbed || [self backgroundHover])", changes)
+        self.assertIn("[target backgroundHover]", changes)
+        self.assertIn("[super sendEvent:event]", changes)
+        self.assertNotRegex(changes, r"\bactivate(?:\]|[A-Z])")
+        for token in ("CGSSetConnectionProperty", "CursorRectsWhenInactive", "qemu_input_",
+                      "keyboard_released =", "makeKey", "orderFront", "orderWindow:"):
             self.assertNotIn(token, changes)
 
     def test_runtime_checks_both_patches_before_applying_them(self) -> None:
@@ -60,14 +63,16 @@ class NativeCursorTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "requires AppKit")
     def test_shape_orientation_hotspot_motion_and_focus(self) -> None:
         cocoa, virgl = patched(COCOA), patched(VIRGL)
-        start = cocoa.index("- (BOOL)nativePointerHere\n{")
-        focus = cocoa[start:cocoa.index("\n}", start) + 2]
+        start = cocoa.index("static bool cocoa_enable_hover_cursor(")
+        hover = cocoa[start:cocoa.index("\n}", start) + 2]
+        focus = cocoa[cocoa.index("- (void)enableNativeHover"):cocoa.index("- (void)leaveNativePointer")]
         shape = cocoa[cocoa.index("static bool cocoa_native_shape_valid"):
                       cocoa.index("@implementation QemuCocoaView")]
         fields = cocoa[cocoa.index("    bool placed;"):cocoa.index("    int desktop_x;")]
         rows = virgl[virgl.index("for (h = 0;"):].rstrip()
         source = (HARNESS.replace("@@SHAPE@@", shape)
                   .replace("@@FOCUS@@", focus)
+                  .replace("@@HOVER@@", hover)
                   .replace("@@FIELDS@@", fields)
                   .replace("@@DEFINE@@", native_branch(cocoa, "head->cursor_dirty = true;"))
                   .replace("@@MOVE@@", native_branch(cocoa, "head->cursor_dirty = false;"))
@@ -85,8 +90,40 @@ class NativeCursorTests(unittest.TestCase):
 HARNESS = r"""
 #import <AppKit/AppKit.h>
 #include <assert.h>
+#include <dlfcn.h>
 
 @@SHAPE@@
+
+static const char *missing;
+static int connections, writes;
+static CGError tagResult;
+
+static int test_connection(void)
+{
+    connections++;
+    return 17;
+}
+
+static CGError test_set_tags(int connection, CGWindowID window, const void *mask, int bits)
+{
+    assert(connection == 17 && window == 246);
+    assert(bits == 64 && *(const uint64_t *)mask == (1ULL << 5));
+    writes++;
+    return tagResult;
+}
+
+static void *test_symbol(void *handle, const char *name)
+{
+    assert(handle == RTLD_DEFAULT);
+    if (missing && !strcmp(name, missing)) return NULL;
+    if (!strcmp(name, "CGSMainConnectionID")) return (void *)test_connection;
+    if (!strcmp(name, "CGSSetWindowTags")) return (void *)test_set_tags;
+    abort();
+}
+
+#define dlsym test_symbol
+@@HOVER@@
+#undef dlsym
 
 static void copy_rows(void *data, void *data2, bool top)
 {
@@ -152,9 +189,14 @@ static QEMUCursor *qemu_console_get_cursor(void *con)
 }
 
 static bool keyboard_released, menuTracking, isAbsoluteEnabled = true;
-static NSInteger topWindow = 1;
+static NSInteger topWindow = 246;
+static NSUInteger buttons;
 
-@interface TestView : NSObject
+@interface TestView : NSObject {
+    BOOL nativeHover;
+}
+@property NSWindowStyleMask styleMask;
+@property NSInteger windowNumber;
 @property (getter=isActive) BOOL active;
 @property BOOL vmHasTheKeyboard;
 @end
@@ -164,7 +206,8 @@ static NSInteger topWindow = 1;
 - (BOOL)isOnActiveSpace { return YES; }
 - (id)attachedSheet { return nil; }
 - (id)modalWindow { return nil; }
-- (NSInteger)windowNumber { return 1; }
+- (void)updatePointerTracking {}
++ (NSUInteger)pressedMouseButtons { return buttons; }
 + (NSInteger)windowNumberAtPoint:(NSPoint)p belowWindowWithWindowNumber:(NSInteger)n { return topWindow; }
 + (NSPoint)mouseLocation { return NSMakePoint(5, 5); }
 - (NSPoint)convertPointFromScreen:(NSPoint)p { return p; }
@@ -192,8 +235,25 @@ static NSInteger topWindow = 1;
 
 static void test_pointer_focus(TestView *view)
 {
+    view.windowNumber = 246;
+    native_pointer_enabled = false;
+    [view enableNativeHover];
+    native_pointer_enabled = true;
+    missing = "CGSMainConnectionID";
+    [view enableNativeHover];
+    missing = "CGSSetWindowTags";
+    [view enableNativeHover];
+    missing = NULL;
+    view.windowNumber = 0;
+    [view enableNativeHover];
+    assert(connections == 0 && writes == 0 && ![view usesNativeHover]);
+    view.windowNumber = 246;
+    tagResult = kCGErrorFailure;
+    [view enableNativeHover];
+    assert(connections == 1 && writes == 1 && ![view usesNativeHover]);
     view.vmHasTheKeyboard = YES;
     assert(![view nativePointerHere]);
+    assert(![view acceptsHoverMotion:NSEventTypeMouseMoved]);
     view.active = YES;
     assert([view nativePointerHere]);
     view.vmHasTheKeyboard = NO;
@@ -205,8 +265,27 @@ static void test_pointer_focus(TestView *view)
     assert([view nativePointerHere]);
     topWindow = 2;
     assert(![view nativePointerHere]);
-    topWindow = 1;
+    topWindow = 246;
     assert([view nativePointerHere]);
+    tagResult = kCGErrorSuccess;
+    [view enableNativeHover];
+    assert(connections == 2 && writes == 2 && [view usesNativeHover]);
+    assert(![view acceptsHoverMotion:NSEventTypeMouseMoved]);
+    view.active = NO;
+    assert([view acceptsHoverMotion:NSEventTypeMouseEntered]);
+    assert([view acceptsHoverMotion:NSEventTypeMouseMoved]);
+    assert(![view acceptsHoverMotion:NSEventTypeLeftMouseDown]);
+    assert(![view acceptsHoverMotion:NSEventTypeRightMouseUp]);
+    assert(![view acceptsHoverMotion:NSEventTypeLeftMouseDragged]);
+    assert(![view acceptsHoverMotion:NSEventTypeKeyDown]);
+    keyboard_released = true;
+    assert(![view acceptsHoverMotion:NSEventTypeMouseMoved]);
+    keyboard_released = false;
+    buttons = 1;
+    assert(![view acceptsHoverMotion:NSEventTypeMouseMoved]);
+    buttons = 0;
+    view.styleMask = NSWindowStyleMaskFullScreen;
+    assert(![view nativePointerHere]);
 }
 
 typedef struct {

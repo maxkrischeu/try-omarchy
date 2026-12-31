@@ -25,7 +25,7 @@ make test
 `make app` ensures `dist/guest/` (the factory and the `try-omarchy` package),
 the staged QEMU runtime and the firmware are current first.
 
-To try the guest's pointer shapes in a disposable window, run `OMARCHY_QEMU_GPU_NATIVE_CURSOR=1 make run-ephemeral`. Check the arrow over the desktop, the insertion point over selectable text and the hand over a link. Move across the browser tabs and pause on a tooltip. The pointer should stay visible. Switch to another app and hover over the VM. The Mac pointer should remain visible. With the pointer over the VM, switch back using Command-Tab. Check that the guest shape returns without another click.
+To try the guest's pointer shapes in a disposable window, run `OMARCHY_QEMU_GPU_NATIVE_CURSOR=1 make run-ephemeral`. Check the arrow over the desktop, the insertion point over selectable text and the hand over a link. Move across the browser tabs and pause on a tooltip. The pointer should stay visible. This experimental variant uses a private, optional WindowServer flag for hover. Switch to another app and move over the exposed VM without clicking. When supported, guest shapes should change over text and links while the other app stays active. When unavailable, the Mac pointer should remain visible. Check that the release shortcut suspends hover. With the pointer over the VM, switch back using Command-Tab. Check that the guest shape returns without another click.
 
 The staged runtime is a complete, checksum-pinned Apple Silicon closure built
 for macOS 15.0. Runtime and app assembly do not resolve libraries or `zstd`

@@ -2,7 +2,15 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
 
 --- a/ui/cocoa.m
 +++ b/ui/cocoa.m
-@@ -129,6 +129,9 @@
+@@ -29,6 +29,7 @@
+ #import <Cocoa/Cocoa.h>
+ #import <QuartzCore/QuartzCore.h>
+ #include <crt_externs.h>
++#include <dlfcn.h>
+ #include <IOKit/hidsystem/IOHIDLib.h>
+ #include <IOKit/hidsystem/IOHIDParameter.h>
+ #include <objc/runtime.h>
+@@ -129,6 +130,9 @@
      NSWindow *window;
      unsigned index;
      bool placed;
@@ -12,7 +20,7 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
      int desktop_x;
      int desktop_y;
      /* The guest's logical size of this output, the window's size in points. */
-@@ -161,6 +164,7 @@
+@@ -161,6 +165,7 @@
  static QKbdState *kbd;
  static int64_t injectedTextSource;
  static int cursor_hide = 1;
@@ -20,10 +28,11 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
  static int left_command_key_enabled = 1;
  
  /* Device-dependent Command bits of -[NSEvent modifierFlags] (IOLLEvent.h). */
-@@ -822,6 +826,10 @@
+@@ -822,6 +827,11 @@
      CFMachPortRef eventsTap;
      CGColorSpaceRef colorspace;
      CALayer *cursorLayer;
++    BOOL nativeHover;
 +    NSCursor *nativeShape, *nativeInstalled;
 +    NSData *nativePixels;
 +    NSSize nativeScale;
@@ -31,10 +40,31 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
      QEMUCursor *cursor;
      int mouseX;
      int mouseY;
-@@ -1805,6 +1813,47 @@
+@@ -1805,6 +1815,68 @@
          method, (IMP)cocoa_notch_reserves_menu_bar);
  }
  
++/*
++ * NSTrackingActiveAlways delivers motion, but an inactive application's
++ * NSCursor may not be shown. Limit this optional WindowServer tag to each
++ * VM window. Never change cursor ownership for the entire connection.
++ * https://github.com/NUIKit/CGSInternal/blob/master/CGSWindow.h
++ */
++static bool cocoa_enable_hover_cursor(NSWindow *window)
++{
++    typedef int (*ConnectionID)(void);
++    typedef CGError (*SetWindowTags)(int, CGWindowID, const void *, int);
++    ConnectionID connection = (ConnectionID)dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
++    SetWindowTags set_tags = (SetWindowTags)dlsym(RTLD_DEFAULT, "CGSSetWindowTags");
++    NSInteger number = window.windowNumber;
++    if (!connection || !set_tags || number <= 0 || number > UINT32_MAX) {
++        return false;
++    }
++    const uint64_t sets_cursor_in_background[2] = { 1u << 5, 0 };
++    return set_tags(connection(), (CGWindowID)number,
++                    sets_cursor_in_background, 64) == kCGErrorSuccess;
++}
++
 +/* One independent, immutable snapshot. The GPU reuses its cursor storage. */
 +static bool cocoa_native_shape_valid(int w, int h, int x, int y)
 +{
@@ -79,7 +109,7 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
  @implementation QemuCocoaView
  - (id)initWithFrame:(NSRect)frameRect
  #ifdef CONFIG_OPENGL
-@@ -1852,6 +1901,9 @@
+@@ -1852,6 +1924,9 @@
      }
  
      CGColorSpaceRelease(colorspace);
@@ -89,16 +119,36 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
      [cursorLayer release];
      cursor_unref(cursor);
      [super dealloc];
-@@ -1910,8 +1962,96 @@
+@@ -1910,8 +1985,132 @@
      [NSCursor unhide];
  }
  
++- (void)enableNativeHover
++{
++    if (native_pointer_enabled && cocoa_enable_hover_cursor([self window])) {
++        nativeHover = YES;
++        [self updatePointerTracking];
++    }
++}
++
++- (BOOL)usesNativeHover
++{
++    return nativeHover && !([[self window] styleMask] & NSWindowStyleMaskFullScreen);
++}
++
++- (BOOL)backgroundHover
++{
++    return [self usesNativeHover] &&
++           (![NSApp isActive] || ![self vmHasTheKeyboard] || keyboard_released);
++}
++
 +/* AppKit owns the pointer's position. A guest update can only change its
 + * appearance inside the unobscured content of this window. */
 +- (BOOL)nativePointerHere
 +{
 +    NSWindow *w = [self window];
-+    if (![NSApp isActive] || ![self vmHasTheKeyboard] || keyboard_released ||
++    if (keyboard_released || (![self usesNativeHover] &&
++        (![NSApp isActive] || ![self vmHasTheKeyboard])) ||
 +        !isAbsoluteEnabled || ![w isVisible] || ![w isOnActiveSpace] ||
 +        menuTracking || [w attachedSheet] || [NSApp modalWindow]) {
 +        return NO;
@@ -107,6 +157,12 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
 +    NSPoint p = [self convertPoint:[w convertPointFromScreen:screenPoint] fromView:nil];
 +    return NSPointInRect(p, [self visibleRect]) &&
 +           [NSWindow windowNumberAtPoint:screenPoint belowWindowWithWindowNumber:0] == w.windowNumber;
++}
++
++- (BOOL)acceptsHoverMotion:(NSEventType)type
++{
++    return (type == NSEventTypeMouseEntered || type == NSEventTypeMouseMoved) &&
++           [self backgroundHover] && ![NSEvent pressedMouseButtons] && [self nativePointerHere];
 +}
 +
 +- (void)leaveNativePointer
@@ -135,6 +191,16 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
 +        nativeInstalled = next;
 +        [next set];
 +    }
++}
++
++- (void)refreshNativeFocus
++{
++    /* ActiveAlways does not send a second mouseEntered when focus returns. */
++    if ([self usesNativeHover] && ![self backgroundHover] && !isMouseGrabbed &&
++        [self nativePointerHere]) {
++        [self grabMouse];
++    }
++    [self refreshNativePointer:YES];
 +}
 +
 +- (void)rebuildNativePointer
@@ -186,7 +252,7 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
      [CATransaction begin];
      [CATransaction setDisableActions:YES];
  
-@@ -2226,6 +2366,9 @@
+@@ -2226,6 +2425,9 @@
  - (void) setMenuTracking:(bool)tracking
  {
      menuTracking = tracking;
@@ -196,17 +262,74 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
      if (!tracking) {
          [self updateNotchReveal];
      }
-@@ -3224,6 +3367,9 @@
+@@ -3098,7 +3300,7 @@
+ 
+ - (void) handleMouseEvent:(NSEvent *)event button:(InputButton)button down:(bool)down
+ {
+-    if (!isMouseGrabbed) {
++    if (!isMouseGrabbed || [self backgroundHover]) {
+         return;
+     }
+ 
+@@ -3111,7 +3313,14 @@
+ 
+ - (void) handleMouseEvent:(NSEvent *)event
+ {
+-    if (!isMouseGrabbed) {
++    if ([self backgroundHover]) {
++        if (![self acceptsHoverMotion:[event type]]) {
++            return;
++        }
++        if (!nativeInstalled || [event type] == NSEventTypeMouseEntered) {
++            [self refreshNativePointer:YES];
++        }
++    } else if (!isMouseGrabbed) {
+         return;
+     }
+ 
+@@ -3183,11 +3392,17 @@
+             }
+         }
+         [self ungrabMouse];
++    } else if ([self usesNativeHover]) {
++        [self leaveNativePointer];
+     }
+ }
+ 
+ - (void) mouseEntered:(NSEvent *)event
+ {
++    if ([self backgroundHover]) {
++        [self handleMouseEvent:event];
++        return;
++    }
+     if (isAbsoluteEnabled && !isMouseGrabbed) {
+         [self grabMouse];
+     }
+@@ -3224,6 +3439,13 @@
          NSTrackingMouseEnteredAndExited |
          NSTrackingMouseMoved |
          NSTrackingInVisibleRect;
-+    if (native_pointer_enabled) {
++    if ([self usesNativeHover]) {
++        /* ActiveAlways cannot deliver cursorUpdate; mouseEntered sets it. */
++        options &= ~(NSTrackingActiveInKeyWindow | NSTrackingActiveInActiveApp);
++        options |= NSTrackingActiveAlways;
++    } else if (native_pointer_enabled) {
 +        options |= NSTrackingCursorUpdate;
 +    }
      NSArray *areas = [[self trackingAreas] copy];
      NSTrackingArea *area;
  
-@@ -3341,6 +3487,9 @@
+@@ -3311,6 +3533,9 @@
+ 
+ - (void) mouseUp:(NSEvent *)event
+ {
++    if ([self backgroundHover]) {
++        return;
++    }
+     if (!isMouseGrabbed) {
+         [self grabMouse];
+     }
+@@ -3341,6 +3566,9 @@
      }
      [self hideCursor];
      CGAssociateMouseAndMouseCursorPosition(isAbsoluteEnabled);
@@ -216,7 +339,7 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
      isMouseGrabbed = TRUE; // while isMouseGrabbed = TRUE, QemuCocoaApp sends all events to [cocoaView handleEvent:]
  }
  
-@@ -3352,6 +3501,9 @@
+@@ -3352,6 +3580,9 @@
      [self unhideCursor];
      CGAssociateMouseAndMouseCursorPosition(TRUE);
      isMouseGrabbed = FALSE;
@@ -226,7 +349,7 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
      [self raiseAllButtons];
  }
  
-@@ -3372,6 +3524,9 @@
+@@ -3372,6 +3603,9 @@
          } else {
              CGAssociateMouseAndMouseCursorPosition(isAbsoluteEnabled);
          }
@@ -236,7 +359,7 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
      }
  }
  - (BOOL) isMouseGrabbed {return isMouseGrabbed;}
-@@ -3433,6 +3588,10 @@
+@@ -3433,6 +3667,10 @@
              qemu_input_event_sync();
          });
          [self raiseAllKeys];
@@ -247,27 +370,52 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
      }
  }
  
-@@ -3823,6 +3982,9 @@
+@@ -3616,6 +3854,7 @@
+         }
+         [window setDelegate: self];
+         heads[0].window = window;
++        [cocoaView enableNativeHover];
+ 
+         /* Used for displaying pause on the screen */
+         pauseLabel = [NSTextField new];
+@@ -3823,6 +4062,9 @@
  {
      for (unsigned i = 0; i < head_count; i++) {
          [heads[i].view updateNotchLevel];
 +        if (native_pointer_enabled) {
-+            [heads[i].view refreshNativePointer:YES];
++            [heads[i].view refreshNativeFocus];
 +        }
      }
  }
  
-@@ -3831,6 +3993,9 @@
+@@ -3831,6 +4073,9 @@
      keyboard_released = false;
      for (unsigned i = 0; i < head_count; i++) {
          [heads[i].view updateNotchLevel];
 +        if (native_pointer_enabled) {
-+            [heads[i].view refreshNativePointer:YES];
++            [heads[i].view refreshNativeFocus];
 +        }
          cocoa_enter_full_screen(i);
      }
  }
-@@ -4635,6 +4800,53 @@
+@@ -4206,6 +4451,16 @@
+     QemuCocoaView *view = cocoaView;
+ 
+     COCOA_DEBUG("QemuApplication: sendEvent\n");
++    /* Unfocused tracking must not reach handleEvent's Caps Lock sync. */
++    if (native_pointer_enabled && ([event type] == NSEventTypeMouseEntered ||
++                                   [event type] == NSEventTypeMouseMoved ||
++                                   [event type] == NSEventTypeMouseExited)) {
++        QemuCocoaView *target = cocoa_view_of_window([event window]);
++        if ([target window] == [event window] && [target backgroundHover]) {
++            [super sendEvent:event];
++            return;
++        }
++    }
+     if ([event type] == NSEventTypeFlagsChanged &&
+         cocoa_share_app_switcher_modifier([event keyCode])) {
+         /* Shift toggles in handleEvent, so deliver it only once. */
+@@ -4635,6 +4890,53 @@
  {
      QemuCocoaHead *head = cocoa_head_of(dcl);
  
@@ -321,7 +469,7 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
      dispatch_async(dispatch_get_main_queue(), ^{
          [head->view setMouseX:x y:y on:on];
      });
-@@ -4643,6 +4855,11 @@
+@@ -4643,6 +4945,11 @@
  static void cocoa_cursor_define(DisplayChangeListener *dcl, QEMUCursor *cursor)
  {
      QemuCocoaHead *head = cocoa_head_of(dcl);
@@ -333,7 +481,15 @@ Subject: [PATCH] Cocoa: let macOS move the real guest pointer
  
      dispatch_async(dispatch_get_main_queue(), ^{
          BQL_LOCK_GUARD();
-@@ -5227,7 +5444,8 @@
+@@ -5183,6 +5490,7 @@
+         [window setDelegate:controller];
+         [window orderFront:nil];
+         head->window = window;
++        [head->view enableNativeHover];
+         head_count = i + 1;
+     }
+ }
+@@ -5227,7 +5535,8 @@
      kbd = qkbd_state_init(heads[0].dcl.con);
      heads[0].surface = heads[0].dcl.con ? qemu_console_surface(heads[0].dcl.con) : NULL;
      cocoa_place_heads();
